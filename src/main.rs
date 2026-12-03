@@ -5,7 +5,70 @@ mod emulator;
 use crate::emulator::display::Display;
 use sdl2::event::Event;
 
+/// Headless Blargg-protocol runner: `--headless <rom>`.
+/// Exit codes: 0 pass, 1 fail, 2 timeout, 3 no $6000 signature (screen-only ROM).
+fn run_headless(path: &str) -> i32 {
+    let rom = std::fs::read(path).expect("Failed to read ROM file");
+    let mut cpu = emulator::cpu::CPU::new();
+    let mut bus = emulator::bus::Bus::new();
+    bus.load_rom(&rom);
+    cpu.reset(&mut bus);
+
+    let (mut frames, mut saw_sig, mut reset_wait) = (0u32, false, 0u32);
+    while frames < 60 * 60 {
+        if bus.poll_nmi() {
+            cpu.handle_interrupts(&mut bus, 0);
+            continue;
+        }
+        if cpu.irq && !cpu.registers.interrupt_disable {
+            cpu.handle_interrupts(&mut bus, 1);
+            continue;
+        }
+        let op = cpu.fetch(&mut bus);
+        cpu.execute(op, &mut bus);
+
+        if bus.ppu.frame_complete {
+            bus.ppu.frame_complete = false;
+            frames += 1;
+            let sig = [bus.read(0x6001), bus.read(0x6002), bus.read(0x6003)] == [0xDE, 0xB0, 0x61];
+            if !sig {
+                continue;
+            }
+            saw_sig = true;
+            match bus.read(0x6000) {
+                0x80 => {}
+                0x81 => {
+                    reset_wait += 1;
+                    if reset_wait >= 8 {
+                        cpu.reset(&mut bus);
+                        reset_wait = 0;
+                    }
+                }
+                code => {
+                    let mut text = String::new();
+                    for a in 0x6004u16..0x7000 {
+                        let b = bus.read(a);
+                        if b == 0 {
+                            break;
+                        }
+                        text.push(if b == b'\n' { ' ' } else { b as char });
+                    }
+                    println!("RESULT {} {}", code, text.trim());
+                    return if code == 0 { 0 } else { 1 };
+                }
+            }
+        }
+    }
+    println!("RESULT {}", if saw_sig { "TIMEOUT" } else { "NOSIG" });
+    if saw_sig { 2 } else { 3 }
+}
+
 fn main() {
+    let args: Vec<String> = std::env::args().collect();
+    if args.len() == 3 && args[1] == "--headless" {
+        std::process::exit(run_headless(&args[2]));
+    }
+
     let mut emulator = emulator::Emulator::new();
     let mut event_pump = emulator.display.sdl.event_pump().unwrap();
 

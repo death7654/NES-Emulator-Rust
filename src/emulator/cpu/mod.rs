@@ -52,7 +52,9 @@ impl CPU {
 
         self.registers.pc = (hi << 8) | lo;
 
-        self.registers.set_status(0x24); // Default flag state (Interrupt disable set)
+        self.registers.interrupt_disable = true; // reset only sets I; other flags are untouched
+        // Reset pulls the stack pointer down by 3 (0x00 -> 0xFD at power-on)
+        self.registers.sp = self.registers.sp.wrapping_sub(3);
         self.cycles = 7;
     }
 
@@ -86,6 +88,10 @@ impl CPU {
             1 => InterruptType::IRQ,
             _ => return,
         };
+
+        // Interrupt entry takes 7 cycles: 2 internal cycles, 3 pushes, 2 vector reads
+        self.tick(bus);
+        self.tick(bus);
 
         let pc = self.registers.get_pc();
         let upper = (pc >> 8) as u8;
@@ -438,11 +444,13 @@ impl CPU {
 
             AddressingModes::ZeroPageX => {
                 let base = self.fetch(bus);
+                self.read_bus(bus, base as u16); // dummy read while the index is added
                 base.wrapping_add(self.registers.get_x()) as u16
             }
 
             AddressingModes::ZeroPageY => {
                 let base = self.fetch(bus);
+                self.read_bus(bus, base as u16); // dummy read while the index is added
                 base.wrapping_add(self.registers.get_y()) as u16
             }
 
@@ -474,6 +482,7 @@ impl CPU {
 
             AddressingModes::XIndexedZeroPageIndirect => {
                 let base = self.fetch(bus);
+                self.read_bus(bus, base as u16); // dummy read while X is added
                 let ptr = base.wrapping_add(self.registers.get_x());
 
                 let lower = self.read_bus(bus, ptr as u16);
@@ -911,6 +920,10 @@ impl CPU {
         match addressing_mode {
             AddressingModes::Accumulator => self.registers.get_a(),
             _ => {
+                // abs,X read-modify-write always takes the extra page-fix cycle
+                if let AddressingModes::AbsoluteX = addressing_mode {
+                    self.tick(bus);
+                }
                 let val = self.read_bus(bus, address);
                 self.tick(bus);
                 val
@@ -981,6 +994,8 @@ impl CPU {
     }
 
     fn rti(&mut self, bus: &mut Bus) {
+        self.tick(bus); // dummy read of the byte after the opcode
+        self.tick(bus); // stack pointer increment
         let status = self.pop_stack(bus);
 
         let lower = self.pop_stack(bus);
@@ -992,11 +1007,14 @@ impl CPU {
     }
 
     fn rts(&mut self, bus: &mut Bus) {
+        self.tick(bus); // dummy read of the byte after the opcode
+        self.tick(bus); // stack pointer increment
         let lower = self.pop_stack(bus);
         let upper = self.pop_stack(bus);
 
         let pulled_pc = ((upper as u16) << 8) | (lower as u16);
         let new_pc = pulled_pc.wrapping_add(1);
+        self.tick(bus); // PC increment
         self.registers.set_pc(new_pc);
     }
 

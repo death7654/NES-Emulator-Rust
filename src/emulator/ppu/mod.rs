@@ -40,6 +40,7 @@ pub struct PPU {
     sprite_eval_target_line: u16,
 
     vram_read_buffer: u8,
+    open_bus: u8, // last value on the PPU data bus (write-only regs read this)
     ppu_bus_address: u16,
 
     // registers the cpu can access
@@ -94,6 +95,7 @@ impl PPU {
             secondary_sprite0: [false; 8],
             sprite_eval_target_line: 0,
             vram_read_buffer: 0,
+            open_bus: 0,
             ppu_bus_address: 0,
             ppuctrl: 0,
             ppumask: 0,
@@ -282,7 +284,7 @@ impl PPU {
         // Odd frame cycle skip handling. This path also wraps scanlines
         // back to 0 (line 261 -> 0), so it must mark the frame complete
         // here too, same as the normal wraparound below.
-        if self.scanlines == 261 && rendering_enabled && self.is_odd_frame && self.ppu_dots == 339 {
+        if self.scanlines == 261 && rendering_enabled && self.is_odd_frame && self.ppu_dots == 340 {
             self.ppu_dots = 0;
             self.scanlines = 0;
             self.is_odd_frame = !self.is_odd_frame;
@@ -618,7 +620,8 @@ impl PPU {
 
         match reg {
             2 => {
-                let status = self.ppustatus;
+                // Bits 7-5 are status flags, bits 4-0 come from the open bus
+                let status = (self.ppustatus & 0xE0) | (self.open_bus & 0x1F);
 
                 // Reading clears bit 7 (VBlank flag)
                 self.ppustatus &= !0x80;
@@ -626,9 +629,14 @@ impl PPU {
                 // Reading resets the double-write latch
                 self.w = false;
 
+                self.open_bus = status;
                 status
             }
-            4 => self.oam_ram[self.oam_address as usize],
+            4 => {
+                let value = self.oam_ram[self.oam_address as usize];
+                self.open_bus = value;
+                value
+            }
             7 => {
                 let current_vram_addr = self.v & 0x3FFF;
                 let data = self.ppu_read(cartridge, current_vram_addr);
@@ -637,23 +645,29 @@ impl PPU {
                 let increment = if (self.ppuctrl & 0x04) != 0 { 32 } else { 1 };
                 self.v = self.v.wrapping_add(increment);
 
-                // Palette reads are unbuffered, standard reads use the latch buffer
-                if current_vram_addr >= 0x3F00 {
+                // Palette reads are unbuffered (top 2 bits come from the open bus),
+                // standard reads use the latch buffer
+                let result = if current_vram_addr >= 0x3F00 {
                     self.vram_read_buffer = self.ppu_read(cartridge, current_vram_addr - 0x1000);
-                    data
+                    (data & 0x3F) | (self.open_bus & 0xC0)
                 } else {
                     let buffered = self.vram_read_buffer;
                     self.vram_read_buffer = data;
                     buffered
-                }
+                };
+                self.open_bus = result;
+                result
             }
 
-            // 0x2000, 0x2001, 0x2003, 0x2005, 0x2006 are write-only
-            _ => 0,
+            // 0x2000, 0x2001, 0x2003, 0x2005, 0x2006 are write-only: they return the open bus
+            _ => self.open_bus,
         }
     }
     pub fn cpu_write(&mut self, cartridge: &mut Cartridge, addr: u16, data: u8) {
         let reg = addr % 8;
+
+        // Any write to a PPU register refreshes the open bus
+        self.open_bus = data;
 
         match reg {
             // 0x2000, set ppu controls

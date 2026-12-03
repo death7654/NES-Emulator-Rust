@@ -1,6 +1,6 @@
-mod bus;
+pub mod bus;
 mod cartridge;
-mod cpu;
+pub mod cpu;
 pub mod display;
 mod input;
 mod memory;

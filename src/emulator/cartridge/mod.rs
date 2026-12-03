@@ -286,7 +286,8 @@ impl Mapper for Mapper3
             0x8000..=0xFFFF =>
             {
                 let relative_address = address - 0x8000;
-                self.prg_rom[relative_address as usize]
+                // 16 KB PRG images mirror across $8000-$FFFF
+                self.prg_rom[relative_address as usize % self.prg_rom.len()]
             }
             _ => 0
         }
